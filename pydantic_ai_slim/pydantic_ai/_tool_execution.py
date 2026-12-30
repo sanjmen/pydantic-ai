@@ -1395,6 +1395,16 @@ class _ToolCallProcessor(Generic[DepsT, NodeRunEndT], ABC):
                 if self._is_retry_wins_trigger(part, kind=kind):
                     self.retry_wins_triggered = True
 
+    def _stamp_answered_by(self, call: _messages.ToolCallPart, result: _FunctionCallResult) -> _FunctionCallResult:
+        """Stamp who answered `call`, if anyone, on its return parts."""
+        tool_parts, user_content = result
+        if (answerer := self.tool_call_answered_by.get(call.tool_call_id)) is not None:
+            tool_parts = [
+                dataclasses.replace(part, answered_by=answerer) if isinstance(part, _messages.ToolReturnPart) else part
+                for part in tool_parts
+            ]
+        return tool_parts, user_content
+
     async def _call_tool_stamped(
         self,
         tool_call: ValidatedToolCall[DepsT] | _messages.ToolCallPart,
@@ -1402,14 +1412,8 @@ class _ToolCallProcessor(Generic[DepsT, NodeRunEndT], ABC):
         tool_call_result: DeferredToolResult | None,
     ) -> _FunctionCallResult:
         """Run the call, and stamp who answered it, if anyone, on its return so the history and the result event agree."""
-        tool_parts, user_content = await self._call_tool(tool_call, tool_call_result=tool_call_result)
         call = tool_call.call if isinstance(tool_call, ValidatedToolCall) else tool_call
-        if (answerer := self.tool_call_answered_by.get(call.tool_call_id)) is not None:
-            tool_parts = [
-                dataclasses.replace(part, answered_by=answerer) if isinstance(part, _messages.ToolReturnPart) else part
-                for part in tool_parts
-            ]
-        return tool_parts, user_content
+        return self._stamp_answered_by(call, await self._call_tool(tool_call, tool_call_result=tool_call_result))
 
     def _private_of_revealed(self, revealed: list[str], carried: list[str]) -> list[str]:
         """Which of `revealed` tools are `'private'`, for the reveal's stamp.
@@ -1439,6 +1443,8 @@ class _ToolCallProcessor(Generic[DepsT, NodeRunEndT], ABC):
         else:
             validated = None
             call = tool_call
+        if (supplied := self._supplied_external_result(call, tool_call_result)) is not None:
+            return supplied
         if not isinstance(tool_call_result, ToolApproved | None):
             self._release_unrun_call(call)
 
@@ -1451,37 +1457,6 @@ class _ToolCallProcessor(Generic[DepsT, NodeRunEndT], ABC):
                     tool_result = await self._execute_tool_call(validated)
                 case ToolDenied():
                     tool_result = tool_call_result
-                case exceptions.ToolFailed():
-                    m = _messages.ToolReturnPart(
-                        tool_name=call.tool_name,
-                        content=tool_call_result.message,
-                        tool_call_id=call.tool_call_id,
-                        tool_kind=call.tool_kind,
-                        ui_visibility=call.ui_visibility,
-                        outcome='failed',
-                    )
-                    raise ToolFailedError(m)
-                case exceptions.ModelRetry():
-                    raise ToolRetryError(
-                        _output.build_retried_tool_return(
-                            tool_call_result,
-                            tool_name=call.tool_name,
-                            tool_call_id=call.tool_call_id,
-                            tool_kind=call.tool_kind,
-                            ui_visibility=call.ui_visibility,
-                        )
-                    )
-                # TODO(v3): remove `RetryPromptPart`
-                case _messages.RetryPromptPart():  # pyright: ignore[reportDeprecated]
-                    raise ToolRetryError(
-                        _output.retried_return_from_legacy(
-                            tool_call_result,
-                            tool_name=call.tool_name,
-                            tool_call_id=call.tool_call_id,
-                            tool_kind=call.tool_kind,
-                            ui_visibility=call.ui_visibility,
-                        )
-                    )
                 case _:
                     tool_result = await self._answer_result(validated, tool_call_result)
         except ToolRetryError as e:
@@ -1491,6 +1466,57 @@ class _ToolCallProcessor(Generic[DepsT, NodeRunEndT], ABC):
         except exceptions.RunCancelled as e:
             return [cancelled_sub_agent_return(call, e)], None
 
+        return self._build_tool_result_parts(call, tool_result)
+
+    def _supplied_external_result(
+        self, call: _messages.ToolCallPart, tool_call_result: DeferredToolResult | None
+    ) -> _FunctionCallResult | None:
+        """Build the settled parts for an already-produced external result, or `None` if the call still has work to run."""
+        if tool_call_result is None or isinstance(tool_call_result, ToolApproved | ToolDenied):
+            return None
+        if call.tool_call_id in self.question_calls and isinstance(tool_call_result, _messages.ToolReturn):
+            return None
+        self._release_unrun_call(call)
+        match tool_call_result:
+            case exceptions.ToolFailed():
+                return [
+                    _messages.ToolReturnPart(
+                        tool_name=call.tool_name,
+                        content=tool_call_result.message,
+                        tool_call_id=call.tool_call_id,
+                        tool_kind=call.tool_kind,
+                        ui_visibility=call.ui_visibility,
+                        outcome='failed',
+                    )
+                ], None
+            case exceptions.ModelRetry():
+                return [
+                    _output.build_retried_tool_return(
+                        tool_call_result,
+                        tool_name=call.tool_name,
+                        tool_call_id=call.tool_call_id,
+                        tool_kind=call.tool_kind,
+                        ui_visibility=call.ui_visibility,
+                    )
+                ], None
+            # TODO(v3): remove `RetryPromptPart`
+            case _messages.RetryPromptPart():  # pyright: ignore[reportDeprecated]
+                return [
+                    _output.retried_return_from_legacy(
+                        tool_call_result,
+                        tool_name=call.tool_name,
+                        tool_call_id=call.tool_call_id,
+                        tool_kind=call.tool_kind,
+                        ui_visibility=call.ui_visibility,
+                    )
+                ], None
+            case _messages.ToolReturn():
+                return self._build_tool_result_parts(call, tool_call_result)
+            case _:
+                assert_never(tool_call_result)
+
+    def _build_tool_result_parts(self, call: _messages.ToolCallPart, tool_result: Any) -> _FunctionCallResult:
+        """Build the normalized return part, tool reveals, and optional user content for a settled result."""
         # If the called tool's `ToolDefinition.tool_kind` declares a registered typed subclass
         # (e.g. `'tool-search'`), promote the return part to that subclass. This keeps the
         # typed identity intact across multi-turn history: the next turn's discovery parser /
@@ -1632,6 +1658,7 @@ class _ToolCallProcessor(Generic[DepsT, NodeRunEndT], ABC):
                         already_cancelled=self.ctx.deps.cancellation.issued_tasks(),
                     )
                     self._record_completed_calls(tasks_by_index, tool_calls, results)
+                    self._record_supplied_calls(tool_calls, tool_call_results, results)
                     # Drop task owners from the escaping traceback after preserving partial results.
                     tasks_by_index.clear()
                     index_by_task.clear()
@@ -1733,6 +1760,26 @@ class _ToolCallProcessor(Generic[DepsT, NodeRunEndT], ABC):
                 # re-run it. Under `parallel_ordered_events` such results haven't been settled
                 # yet; no result event is emitted for them, so event order is unchanged.
                 self._record_function_result(task.result(), index, call=tool_calls[index], results=results)
+
+    def _record_supplied_calls(
+        self,
+        tool_calls: Sequence[_messages.ToolCallPart],
+        tool_call_results: Mapping[str, DeferredToolResult],
+        results: _CallResults,
+        *,
+        indices: Iterable[int] | None = None,
+    ) -> None:
+        """Record supplied external results that had not settled yet when batch execution stopped."""
+        for index in range(len(tool_calls)) if indices is None else indices:
+            if index in results.function_parts:
+                continue
+            call = tool_calls[index]
+            try:
+                supplied = self._supplied_external_result(call, tool_call_results.get(call.tool_call_id))
+            except exceptions.UserError:
+                continue
+            if supplied is not None:
+                self._record_function_result(self._stamp_answered_by(call, supplied), index, call=call, results=results)
 
     def _take_settled_submission(
         self, tool_calls: list[_messages.ToolCallPart], results: _CallResults, index: int
@@ -2450,9 +2497,10 @@ class _ExhaustiveProcessor(_ToolCallProcessor[DepsT, NodeRunEndT]):
         tasks: list[asyncio.Task[tuple[int, _ToolCallPayload[NodeRunEndT]]]],
         results: _ExhaustiveResults[NodeRunEndT],
     ) -> None:
-        """Record payloads of tasks that finished before a sibling failed or the run was cancelled."""
+        """Record payloads of completed tasks and unsettled supplied external results on failure or cancellation."""
         for task in tasks:
             if task.done() and not task.cancelled() and task.exception() is None:
                 index, payload = task.result()
                 if index not in results.function_parts and isinstance(payload, tuple):
                     self._record_function_result(payload, index, call=self.tool_calls[index], results=results)
+        self._record_supplied_calls(self.tool_calls, self.calls_to_run_results, results, indices=self.function_indices)

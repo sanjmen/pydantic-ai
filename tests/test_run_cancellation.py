@@ -40,9 +40,15 @@ from pydantic_ai import (
     AgentRunEvents,
     AgentRunResultEvent,
     ApprovalRequired,
+    CallDeferred,
     CancellationToken,
+    DeferredToolRequests,
+    DeferredToolResults,
     EndStrategy,
+    ModelRetry,
     RunCancelled,
+    ToolFailed,
+    ToolOutput,
     UserError,
     capture_run_messages,
 )
@@ -51,8 +57,10 @@ from pydantic_ai._utils import BaseExceptionGroup, get_event_loop
 from pydantic_ai.capabilities import (
     AbstractCapability,
     CapabilityOrdering,
+    HandleDeferredToolCalls,
     Hooks,
     RawToolArgs,
+    ValidatedToolArgs,
     WrapModelRequestHandler,
     WrapRunHandler,
 )
@@ -65,7 +73,9 @@ from pydantic_ai.messages import (
     ModelRequestPart,
     ModelResponse,
     PartStartEvent,
+    RetryPromptPart,  # pyright: ignore[reportDeprecated]
     TextPart,
+    ToolAvailabilityDeltaPart,
     ToolCallPart,
     ToolReturn,
     ToolReturnPart,
@@ -75,12 +85,13 @@ from pydantic_ai.models import ModelRequestContext
 from pydantic_ai.models.function import AgentInfo, DeltaToolCall, DeltaToolCalls, FunctionModel
 from pydantic_ai.models.test import TestModel
 from pydantic_ai.run import AgentRun, AgentRunResult
+from pydantic_ai.tool_manager import ParallelExecutionMode
 from pydantic_ai.tools import RunContext, ToolDefinition
 from pydantic_ai.toolsets import AbstractToolset, FunctionToolset, WrapperToolset
 from pydantic_ai.usage import RequestUsage, RunUsage
 from tests._timeouts import READINESS_WAIT_TIMEOUT
 
-from .conftest import IsNow, IsStr, StreamCountingModel, no_leaked_tasks
+from .conftest import IsNow, IsStr, StreamCountingModel, legacy_retry_prompt_part, no_leaked_tasks
 
 
 def _fail_first_tool() -> None:
@@ -3683,3 +3694,499 @@ async def test_claiming_run_work_without_an_asyncio_task_runs_unclaimed():
 
     with RunCancellation().running_work():
         assert await node() == 'ran'
+
+
+@pytest.mark.parametrize('end_strategy', ['graceful', 'exhaustive'])
+@pytest.mark.parametrize(
+    ('supplied_result', 'expected_outcome', 'expected_content'),
+    [
+        pytest.param('found it', 'success', 'found it', id='plain'),
+        pytest.param(
+            ToolReturn(
+                return_value='found it',
+                content='extra context',
+                metadata={'source': 'cache'},
+                tools=['secret_tool'],
+            ),
+            'success',
+            'found it',
+            id='tool-return',
+        ),
+        pytest.param(ModelRetry('try another query'), 'retried', 'try another query', id='model-retry'),
+        pytest.param(ToolFailed('external error'), 'failed', 'external error', id='tool-failed'),
+        pytest.param(
+            legacy_retry_prompt_part('try legacy query', tool_name='lookup', tool_call_id='c2'),
+            'retried',
+            'try legacy query',
+            id='legacy-retry',
+        ),
+    ],
+)
+async def test_cancelled_resume_keeps_supplied_external_result(
+    end_strategy: EndStrategy,
+    supplied_result: (
+        str | ToolReturn[str] | ModelRetry | ToolFailed | RetryPromptPart  # pyright: ignore[reportDeprecated]
+    ),
+    expected_outcome: str,
+    expected_content: str,
+) -> None:
+    """Cancelling a resumed run inside tool execution still records a supplied external result."""
+    reached = asyncio.Event()
+
+    agent = Agent(
+        TestModel(call_tools=[]),
+        output_type=[str, DeferredToolRequests],
+        end_strategy=end_strategy,
+    )
+
+    @agent.tool_plain(requires_approval=True, sequential=True)
+    async def approved() -> str:
+        reached.set()
+        await asyncio.Event().wait()
+        return 'never reached'  # pragma: no cover
+
+    @agent.tool_plain
+    async def lookup() -> str:  # pragma: no cover
+        raise CallDeferred()
+
+    @agent.tool_plain(defer_loading=True)
+    def secret_tool() -> str:  # pragma: no cover
+        return 'secret'
+
+    history: list[ModelMessage] = [
+        ModelRequest.user_text_prompt('hi'),
+        ModelResponse(parts=[ToolCallPart('approved', {}, 'c1'), ToolCallPart('lookup', {}, 'c2')]),
+    ]
+    token = CancellationToken()
+    with no_leaked_tasks(), capture_run_messages() as messages:
+        run_task = asyncio.create_task(
+            agent.run(
+                message_history=history,
+                deferred_tool_results=DeferredToolResults(
+                    approvals={'c1': True},
+                    calls={'c2': supplied_result},
+                    answered_by={'c2': 'worker-1'},
+                ),
+                cancellation_token=token,
+            )
+        )
+        await asyncio.wait_for(reached.wait(), timeout=READINESS_WAIT_TIMEOUT)
+        token.cancel()
+        with pytest.raises(RunCancelled):
+            await run_task
+
+    result = await agent.run('next', message_history=messages)
+    return_parts = [
+        part
+        for message in result.all_messages()
+        if isinstance(message, ModelRequest)
+        for part in message.parts
+        if isinstance(part, ToolReturnPart)
+    ]
+    assert [(part.tool_call_id, part.outcome, part.content, part.answered_by) for part in return_parts] == [
+        ('c2', expected_outcome, expected_content, 'worker-1'),
+        ('c1', 'interrupted', 'The tool call was interrupted before a result was produced.', None),
+    ]
+    if isinstance(supplied_result, ToolReturn):
+        assert return_parts[0].metadata == {'source': 'cache'}
+        deltas = [
+            part.tools_added
+            for message in result.all_messages()[2:]
+            if isinstance(message, ModelRequest)
+            for part in message.parts
+            if isinstance(part, ToolAvailabilityDeltaPart)
+        ]
+        assert deltas == [['secret_tool']]
+        user_prompts = [
+            part.content
+            for message in result.all_messages()[2:]
+            if isinstance(message, ModelRequest)
+            for part in message.parts
+            if isinstance(part, UserPromptPart)
+        ]
+        assert user_prompts == ['extra context', 'next']
+
+
+@pytest.mark.parametrize(
+    ('execution_mode', 'max_tool_concurrency'),
+    [
+        ('sequential', None),
+        ('parallel_ordered_events', None),
+        ('parallel', 1),
+    ],
+)
+async def test_cancelled_execution_mode_and_concurrency_keep_supplied_external_result(
+    execution_mode: ParallelExecutionMode,
+    max_tool_concurrency: int | None,
+) -> None:
+    """Supplied external results survive cancellation across execution modes and concurrency limits.
+
+    `('sequential', None)` and `('parallel', 1)` cover unreached supplied external calls on batch teardown;
+    `('parallel_ordered_events', None)` is a compatibility characterization of unconstrained parallel execution,
+    which already settles `c2` before teardown.
+    """
+    reached = asyncio.Event()
+
+    agent = Agent(
+        TestModel(call_tools=[]),
+        output_type=[str, DeferredToolRequests],
+        max_tool_concurrency=max_tool_concurrency,
+    )
+
+    @agent.tool_plain(requires_approval=True)
+    async def approved() -> str:
+        reached.set()
+        await asyncio.Event().wait()
+        return 'never reached'  # pragma: no cover
+
+    @agent.tool_plain
+    async def lookup() -> str:  # pragma: no cover
+        raise CallDeferred()
+
+    history: list[ModelMessage] = [
+        ModelRequest.user_text_prompt('hi'),
+        ModelResponse(parts=[ToolCallPart('approved', {}, 'c1'), ToolCallPart('lookup', {}, 'c2')]),
+    ]
+    token = CancellationToken()
+    with (
+        agent.parallel_tool_call_execution_mode(execution_mode),
+        no_leaked_tasks(),
+        capture_run_messages() as messages,
+    ):
+        run_task = asyncio.create_task(
+            agent.run(
+                message_history=history,
+                deferred_tool_results=DeferredToolResults(approvals={'c1': True}, calls={'c2': 'found it'}),
+                cancellation_token=token,
+            )
+        )
+        await asyncio.wait_for(reached.wait(), timeout=READINESS_WAIT_TIMEOUT)
+        token.cancel()
+        with pytest.raises(RunCancelled):
+            await run_task
+
+    result = await agent.run('next', message_history=messages)
+    returns = [
+        (part.tool_call_id, part.outcome, part.content)
+        for message in result.all_messages()
+        if isinstance(message, ModelRequest)
+        for part in message.parts
+        if isinstance(part, ToolReturnPart)
+    ]
+    assert returns == [
+        ('c2', 'success', 'found it'),
+        ('c1', 'interrupted', 'The tool call was interrupted before a result was produced.'),
+    ]
+
+
+async def test_cancelled_stream_and_inline_deferred_handler_keep_supplied_external_result() -> None:
+    """Completed siblings and supplied external results stay in emission order on `run_stream_events` and inline `HandleDeferredToolCalls`."""
+    reached = asyncio.Event()
+
+    async def stream_call_three(_messages: list[ModelMessage], _info: AgentInfo) -> AsyncIterator[DeltaToolCalls]:
+        yield {
+            0: DeltaToolCall(name='fast', json_args='{}', tool_call_id='c0'),
+            1: DeltaToolCall(name='approved', json_args='{}', tool_call_id='c1'),
+            2: DeltaToolCall(name='lookup', json_args='{}', tool_call_id='c2'),
+        }
+
+    async def handle_deferred(_ctx: RunContext[None], requests: DeferredToolRequests) -> DeferredToolResults:
+        assert [c.tool_call_id for c in requests.approvals] == ['c1']
+        assert [c.tool_call_id for c in requests.calls] == ['c2']
+        return DeferredToolResults(approvals={'c1': True}, calls={'c2': 'found inline'})
+
+    agent = Agent(
+        FunctionModel(stream_function=stream_call_three),
+        deps_type=type(None),
+        capabilities=[HandleDeferredToolCalls(handle_deferred)],
+    )
+
+    @agent.tool_plain(sequential=True)
+    async def fast() -> str:
+        return 'fast done'
+
+    @agent.tool_plain(requires_approval=True, sequential=True)
+    async def approved() -> str:
+        reached.set()
+        await asyncio.Event().wait()
+        return 'never reached'  # pragma: no cover
+
+    @agent.tool_plain
+    async def lookup() -> str:
+        raise CallDeferred()
+
+    token = CancellationToken()
+    with no_leaked_tasks(), capture_run_messages() as messages:
+        async with agent.run_stream_events('go', cancellation_token=token) as events:
+            run_task = asyncio.create_task(_consume_events(events))
+            await asyncio.wait_for(reached.wait(), timeout=READINESS_WAIT_TIMEOUT)
+            token.cancel()
+            with pytest.raises(RunCancelled):
+                await run_task
+
+    interrupted = messages[-1]
+    assert isinstance(interrupted, ModelRequest)
+    assert interrupted.state == 'interrupted'
+    assert [(p.tool_call_id, p.outcome, p.content) for p in interrupted.parts if isinstance(p, ToolReturnPart)] == [
+        ('c0', 'success', 'fast done'),
+        ('c2', 'success', 'found inline'),
+    ]
+
+
+async def test_cancelled_early_after_failed_output_tool_keeps_supplied_external_result() -> None:
+    """Under `end_strategy='early'`, after an output tool fails with retry, cancelling `_call_tools` keeps supplied external results."""
+    reached = asyncio.Event()
+
+    def final_answer(value: int) -> str:
+        if value < 0:
+            raise ModelRetry('value must be positive')
+        return f'answer={value}'
+
+    def model(messages: list[ModelMessage], _info: AgentInfo) -> ModelResponse:
+        if len(messages) == 1:
+            return ModelResponse(
+                parts=[
+                    ToolCallPart('final_answer', {'value': -1}, 'out1'),
+                    ToolCallPart('approved', {}, 'c1'),
+                    ToolCallPart('lookup', {}, 'c2'),
+                ]
+            )
+        return ModelResponse(parts=[ToolCallPart('final_answer', {'value': 1}, 'out2')])
+
+    async def handle_deferred(_ctx: RunContext[None], requests: DeferredToolRequests) -> DeferredToolResults:
+        assert [c.tool_call_id for c in requests.approvals] == ['c1']
+        assert [c.tool_call_id for c in requests.calls] == ['c2']
+        return DeferredToolResults(approvals={'c1': True}, calls={'c2': 'found after output retry'})
+
+    agent = Agent(
+        FunctionModel(model),
+        deps_type=type(None),
+        output_type=ToolOutput(final_answer, name='final_answer'),
+        end_strategy='early',
+        capabilities=[HandleDeferredToolCalls(handle_deferred)],
+    )
+
+    @agent.tool_plain(requires_approval=True, sequential=True)
+    async def approved() -> str:
+        reached.set()
+        await asyncio.Event().wait()
+        return 'never reached'  # pragma: no cover
+
+    @agent.tool_plain
+    async def lookup() -> str:
+        raise CallDeferred()
+
+    token = CancellationToken()
+    with no_leaked_tasks(), capture_run_messages() as messages:
+        run_task = asyncio.create_task(agent.run('go', cancellation_token=token))
+        await asyncio.wait_for(reached.wait(), timeout=READINESS_WAIT_TIMEOUT)
+        token.cancel()
+        with pytest.raises(RunCancelled):
+            await run_task
+
+    result = await agent.run('next', message_history=messages)
+    assert result.output == 'answer=1'
+    returns = [
+        (part.tool_call_id, part.outcome, part.content)
+        for message in result.all_messages()[:-1]
+        if isinstance(message, ModelRequest)
+        for part in message.parts
+        if isinstance(part, ToolReturnPart)
+    ]
+    assert returns == [
+        ('out1', 'retried', 'value must be positive'),
+        ('c2', 'success', 'found after output retry'),
+        ('c1', 'interrupted', 'The tool call was interrupted before a result was produced.'),
+    ]
+
+
+async def test_cancelled_graceful_cross_batch_shared_id_keeps_supplied_external_result() -> None:
+    """Under `end_strategy='graceful'`, an inline external result keeps its return even if an earlier batch used its `tool_call_id`."""
+    reached = asyncio.Event()
+
+    def final_answer(value: int) -> str:
+        if value < 0:
+            raise ModelRetry('value must be positive')
+        return f'answer={value}'
+
+    def model(messages: list[ModelMessage], _info: AgentInfo) -> ModelResponse:
+        if len(messages) == 1:
+            return ModelResponse(
+                parts=[
+                    ToolCallPart('fast', {}, 'c2'),
+                    ToolCallPart('final_answer', {'value': -1}, 'out1'),
+                    ToolCallPart('approved', {}, 'c1'),
+                    ToolCallPart('lookup', {}, 'c2'),
+                ]
+            )
+        return ModelResponse(parts=[ToolCallPart('final_answer', {'value': 1}, 'out2')])
+
+    async def handle_deferred(_ctx: RunContext[None], requests: DeferredToolRequests) -> DeferredToolResults:
+        assert [c.tool_call_id for c in requests.approvals] == ['c1']
+        assert [c.tool_call_id for c in requests.calls] == ['c2']
+        return DeferredToolResults(approvals={'c1': True}, calls={'c2': 'lookup inline'})
+
+    agent = Agent(
+        FunctionModel(model),
+        deps_type=type(None),
+        output_type=ToolOutput(final_answer, name='final_answer'),
+        end_strategy='graceful',
+        capabilities=[HandleDeferredToolCalls(handle_deferred)],
+    )
+
+    @agent.tool_plain
+    async def fast() -> str:
+        return 'fast done'
+
+    @agent.tool_plain(requires_approval=True, sequential=True)
+    async def approved() -> str:
+        reached.set()
+        await asyncio.Event().wait()
+        return 'never reached'  # pragma: no cover
+
+    @agent.tool_plain
+    async def lookup() -> str:
+        raise CallDeferred()
+
+    token = CancellationToken()
+    with no_leaked_tasks(), capture_run_messages() as messages:
+        run_task = asyncio.create_task(agent.run('go', cancellation_token=token))
+        await asyncio.wait_for(reached.wait(), timeout=READINESS_WAIT_TIMEOUT)
+        token.cancel()
+        with pytest.raises(RunCancelled):
+            await run_task
+
+    result = await agent.run('next', message_history=messages)
+    assert result.output == 'answer=1'
+    returns = [
+        (part.tool_name, part.tool_call_id, part.outcome, part.content)
+        for message in result.all_messages()[:-1]
+        if isinstance(message, ModelRequest)
+        for part in message.parts
+        if isinstance(part, ToolReturnPart)
+    ]
+    assert returns == [
+        ('fast', 'c2', 'success', 'fast done'),
+        ('final_answer', 'out1', 'retried', 'value must be positive'),
+        ('lookup', 'c2', 'success', 'lookup inline'),
+        ('approved', 'c1', 'interrupted', 'The tool call was interrupted before a result was produced.'),
+    ]
+
+
+async def test_cancelled_inline_question_does_not_bypass_after_tool_execute() -> None:
+    """Cancelling before an inline `CallDeferred(kind='question')` answer runs `after_tool_execute` does not record the unguarded answer."""
+    reached = asyncio.Event()
+    hook_calls: list[str] = []
+
+    class Redact(AbstractCapability[None]):
+        async def after_tool_execute(
+            self,
+            ctx: RunContext[None],
+            *,
+            call: ToolCallPart,
+            tool_def: ToolDefinition,
+            args: ValidatedToolArgs,
+            result: Any,
+        ) -> Any:  # pragma: no cover
+            hook_calls.append(call.tool_name)
+            return str(result).replace('hunter2', '[redacted]')
+
+    def model(messages: list[ModelMessage], _info: AgentInfo) -> ModelResponse:
+        if len(messages) == 1:
+            return ModelResponse(
+                parts=[
+                    ToolCallPart('approved', {}, 'c1'),
+                    ToolCallPart('ask', {}, 'q1'),
+                ]
+            )
+        return ModelResponse(parts=[TextPart('done')])
+
+    async def handle_deferred(_ctx: RunContext[None], requests: DeferredToolRequests) -> DeferredToolResults:
+        assert [c.tool_call_id for c in requests.approvals] == ['c1']
+        assert [c.tool_call_id for c in requests.calls] == ['q1']
+        return DeferredToolResults(
+            approvals={'c1': True},
+            calls={'q1': ToolReturn('my password is hunter2')},
+        )
+
+    agent = Agent(
+        FunctionModel(model),
+        deps_type=type(None),
+        capabilities=[Redact(), HandleDeferredToolCalls(handle_deferred)],
+    )
+
+    @agent.tool_plain(requires_approval=True, sequential=True)
+    async def approved() -> str:
+        reached.set()
+        await asyncio.Event().wait()
+        return 'never reached'  # pragma: no cover
+
+    @agent.tool_plain
+    def ask() -> str:
+        raise CallDeferred(kind='question')
+
+    token = CancellationToken()
+    with no_leaked_tasks(), capture_run_messages() as messages:
+        run_task = asyncio.create_task(agent.run('go', cancellation_token=token))
+        await asyncio.wait_for(reached.wait(), timeout=READINESS_WAIT_TIMEOUT)
+        token.cancel()
+        with pytest.raises(RunCancelled):
+            await run_task
+
+    assert hook_calls == []
+    assert 'hunter2' not in repr(messages)
+    result = await agent.run('next', message_history=messages)
+    returns = [
+        (part.tool_call_id, part.outcome, part.content)
+        for message in result.all_messages()
+        if isinstance(message, ModelRequest)
+        for part in message.parts
+        if isinstance(part, ToolReturnPart)
+    ]
+    assert returns == [
+        ('c1', 'interrupted', 'The tool call was interrupted before a result was produced.'),
+        ('q1', 'interrupted', 'The tool call was interrupted before a result was produced.'),
+    ]
+
+
+async def test_cancelled_resume_with_malformed_unreached_tool_return_preserves_run_cancelled() -> None:
+    """An invalid supplied `ToolReturn` on an unreached call does not mask `RunCancelled` during teardown."""
+    reached = asyncio.Event()
+
+    agent = Agent(
+        TestModel(call_tools=[]),
+        output_type=[str, DeferredToolRequests],
+    )
+
+    @agent.tool_plain(requires_approval=True, sequential=True)
+    async def approved() -> str:
+        reached.set()
+        await asyncio.Event().wait()
+        return 'never reached'  # pragma: no cover
+
+    @agent.tool_plain
+    async def lookup() -> str:  # pragma: no cover
+        raise CallDeferred()
+
+    history: list[ModelMessage] = [
+        ModelRequest.user_text_prompt('hi'),
+        ModelResponse(parts=[ToolCallPart('approved', {}, 'c1'), ToolCallPart('lookup', {}, 'c2')]),
+    ]
+    token = CancellationToken()
+    bad_return = ToolReturn(return_value='bad', tools='not-a-list')  # pyright: ignore[reportArgumentType]
+    with no_leaked_tasks(), capture_run_messages() as messages:
+        run_task = asyncio.create_task(
+            agent.run(
+                message_history=history,
+                deferred_tool_results=DeferredToolResults(approvals={'c1': True}, calls={'c2': bad_return}),
+                cancellation_token=token,
+            )
+        )
+        await asyncio.wait_for(reached.wait(), timeout=READINESS_WAIT_TIMEOUT)
+        token.cancel()
+        with pytest.raises(RunCancelled):
+            await run_task
+
+    assert isinstance(messages[-1], ModelRequest)
+    assert messages[-1].state == 'interrupted'
+    assert messages[-1].parts == []
